@@ -28,7 +28,7 @@ Nanobot skill for Odoo 17 ERP integration. Control your business operations via 
 - RMAs (`atech_rma`) and Warranty (`atech_warranty`)
 - Helpdesk (`atech_helpdesk`) -- tickets, teams, escalations, eBay cases and disputes
 - Field Service (`atech_field_service`) -- dispatch board, scheduling
-- Consignment (`atech_consignment`) and ITAD (`projects-custom`)
+- Consignment (`atech_consignment`) and ITAD (`odoo_itad`)
 - Facebook Marketplace (`fb_marketplace_lister`) -- listings, renewal queue, AI content
 - Inbound packages (`inbound_tracking`) -- carrier tracking, receipt confirmation
 - Order status (`atech_order_status`) -- customer status links, quote signatures

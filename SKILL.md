@@ -293,7 +293,7 @@ exactly how those two shipped ungated. Adding any ops method now fails
 | `field_service` | `project.task` (FSM) | `atech_field_service` | `dispatch_board`, `schedule_job`, `unschedule_job`, `unscheduled_jobs` |
 | `ebay` | `product.template` | `sale_ebay` | `resolve_item`, `stage_listing`, `readiness`, `publish`, `end_listing`, `set_sold_comps`, `get_pricing`, `apply_suggested_price`, `listing_summary` |
 | `product_drafts` | `quick.product.draft` | `quick_product`, `new_product_gui` | `attention_needed`, `stalled_drafts`, `ai_spend_summary` |
-| `itad` | `tasks` | `projects-custom` | `ops_summary`, `upcoming_pickups`, `sla_at_risk`, `schedule_pickup` |
+| `itad` | `tasks` | `odoo_itad` | `ops_summary`, `upcoming_pickups`, `sla_at_risk`, `schedule_pickup` |
 | `fb_marketplace` | `fb.marketplace.listing` | `fb_marketplace_lister` | `marketplace_summary`, `renewal_due`, `stale_listings`, `needs_content`, `mark_listed`, `mark_renewed`, `scales`, `read_scale`, `boxes`, `set_package` |
 | `inbound` | `inbound.shipment` | `inbound_tracking` | `dashboard`, `action_queue`, `awaiting_confirmation`, `overdue`, `confirm_receipt`, `receive_line` |
 | `order_status` | `sale.order` | `atech_order_status` | `status_link`, `awaiting_signature`, `confirmation_not_sent`, `settings` |

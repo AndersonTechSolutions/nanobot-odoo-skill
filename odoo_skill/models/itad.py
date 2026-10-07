@@ -1,5 +1,5 @@
 """
-ITAD operations for the ``projects-custom`` module (+ ``product_export_itad``).
+ITAD operations for the ``odoo_itad`` module (+ ``product_export_itad``).
 
 ITAD (IT Asset Disposition) jobs live on a model named literally ``tasks`` —
 not ``project.task``. This is Martin Nikolov's module and the name is a
@@ -97,7 +97,7 @@ class ITADOps(BaseOps):
     """
 
     MODEL = "tasks"
-    MODULE = "projects-custom"
+    MODULE = "odoo_itad"
     MANIFEST_MODEL = "itad.manifest.line"
     RECEIPT_MODEL = "itad.commodity.receipt"
     CONTRACT_MODEL = "itad.contract"
