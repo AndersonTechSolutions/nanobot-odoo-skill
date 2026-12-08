@@ -319,6 +319,20 @@ class TestBestOffers:
         assert decline[3] == {"message": "Too low"}
         assert out["buyer_message_status"].startswith("FAILED")
 
+    def test_unconfirmed_answer_is_reported_and_skips_buyer_message(self, offers, mock_client):
+        warning = {"type": "ir.actions.client", "tag": "display_notification",
+                   "params": {"title": "eBay did not confirm the answer", "type": "warning", "sticky": True,
+                              "message": "The accept on offer 7001 may or may not have reached eBay (timeout)."}}
+        r = Router({("ebay.best.offer", "read"): [OFFER],
+                    ("ebay.best.offer", "action_accept"): warning,
+                    ("product.template", "read"): [PRODUCT]})
+        mock_client._models.execute_kw.side_effect = r
+        out = offers.accept_offer(3, buyer_message="Deal — thanks!")
+        assert "action_message_buyer" not in [c[1] for c in _calls(mock_client)]
+        assert out["response"] == "unconfirmed"
+        assert out["summary"].startswith("UNCONFIRMED") and "timeout" in out["summary"]
+        assert out["buyer_message_status"].startswith("not sent")
+
     def test_counter_below_breakeven_warns_but_sends(self, offers, mock_client):
         rec = dict(OFFER, fee_rate_id=[1, "Laptops"], cost_at_offer=100.0, est_net=93.98,
                    breakeven_price=128.5)
