@@ -98,7 +98,7 @@ class EbayBestOfferOps(BaseOps):
     LIST_FIELDS = _LIST_FIELDS
     DETAIL_FIELDS = _DETAIL_FIELDS
     ORDER = "received_at desc, id desc"
-    REQUIRED_GROUPS = ("sale_ebay.group_ebay_offers", "sales_team.group_sale_manager")
+    REQUIRED_GROUPS = ("sale_ebay.group_ebay_promotions", "sales_team.group_sale_manager")
     ALLOWED_ACTIONS = frozenset({
         "action_accept", "action_decline", "action_counter",
         "action_record_review", "action_message_buyer", "action_sync_now",
