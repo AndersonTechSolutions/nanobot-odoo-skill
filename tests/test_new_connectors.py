@@ -220,6 +220,243 @@ class TestFbMarketplace:
         assert "listing closed" in out["summary"]
         assert "action_mark_sold" not in [c[1] for c in _calls(mock_client)]
 
+    # ── Facebook checkout orders (module 4.16) ───────────────────────
+
+    def test_import_order_sends_only_known_keys(self, fb, mock_client):
+        res = {"success": True, "duplicate": False, "sale_order": "S01800",
+               "partner": "Sam K", "amount": 12.0, "delivery": "WH/OUT/1",
+               "invoices": ["INV/1"]}
+        mock_client._models.execute_kw.side_effect = [res, [{"id": 10, "name": "G430"}]]
+        out = fb.import_order(10, {
+            "fb_order_id": " 1064906909484303 ", "qty": 1, "unit_price": 12.0,
+            "label_mode": "fb", "buyer_name": "Sam K", "evil": "x",
+            "ship_to": {"city": "Grand Rapids", "zip": "49534", "bad": 1}})
+        model, method, args, kw = _calls(mock_client)[0]
+        assert (model, method, args) == (fb.MODEL, "fb_import_order", [[10]])
+        assert kw["order"]["fb_order_id"] == "1064906909484303"
+        assert "evil" not in kw["order"]
+        assert kw["order"]["ship_to"] == {"city": "Grand Rapids", "zip": "49534"}
+        assert "S01800" in out["summary"]
+
+    def test_order_number_must_be_digits(self, fb, mock_client):
+        for bad in ("", "12ab", "1" * 25, None):
+            with pytest.raises(OdooError):
+                fb.update_order(bad, tracking="1Z")
+        assert not _calls(mock_client)
+
+    def test_update_order_is_model_level(self, fb, mock_client):
+        mock_client._models.execute_kw.side_effect = [{"success": True, "actions": []}]
+        fb.update_order("1064906909484303", tracking="9400", carrier="USPS",
+                        fund_status="Paid", payout_id="14388")
+        model, method, args, kw = _calls(mock_client)[0]
+        assert (model, method) == ("fb.marketplace.sale", "fb_order_sync")
+        assert args == ["1064906909484303", {"tracking": "9400", "carrier": "USPS",
+                                             "fund_status": "paid", "payout_id": "14388"}]
+        with pytest.raises(OdooError):
+            fb.update_order("1064906909484303", fund_status="refunded")
+
+    def test_attach_label_reads_a_pdf_file_only(self, fb, mock_client, tmp_path, monkeypatch):
+        labels = tmp_path / "labels"
+        monkeypatch.setenv("FB_LISTER_LABEL_DIR", str(labels))
+        labels.mkdir()
+        pdf = labels / "label.pdf"
+        pdf.write_bytes(b"%PDF-1.4 label")
+        mock_client._models.execute_kw.side_effect = [{"success": True, "big": "x" * 999}]
+        out = fb.attach_label("1064906909484303", str(pdf), tracking="9400")
+        _, method, args, kw = _calls(mock_client)[0]
+        assert method == "fb_attach_label"
+        assert args[1] == "JVBERi0xLjQgbGFiZWw="
+        assert kw == {"tracking": "9400"}
+        assert "big" not in out, "only allowlisted result keys reach the agent"
+        outside = tmp_path / "other.pdf"
+        outside.write_bytes(b"%PDF-1.4 secret")
+        txt = labels / "secret.txt"
+        txt.write_text("not a pdf")
+        link = labels / "link.pdf"
+        link.symlink_to(outside)
+        big = labels / "big.pdf"
+        big.write_bytes(b"%PDF-" + b"0" * (5 * 1024 * 1024))
+        for bad in (outside, txt, link, big, labels / ".." / "other.pdf"):
+            with pytest.raises(OdooError):
+                fb.attach_label("1064906909484303", str(bad))
+        assert len(_calls(mock_client)) == 1
+
+    def test_label_dir_must_not_be_a_link(self, fb, tmp_path, monkeypatch):
+        real = tmp_path / "real"
+        real.mkdir()
+        (tmp_path / "linked").symlink_to(real)
+        monkeypatch.setenv("FB_LISTER_LABEL_DIR", str(tmp_path / "linked"))
+        with pytest.raises(OdooError):
+            fb._label_dir()
+
+    def test_make_own_label_saves_pdf_instead_of_returning_it(self, fb, mock_client, tmp_path, monkeypatch):
+        monkeypatch.setenv("FB_LISTER_LABEL_DIR", str(tmp_path))
+        mock_client._models.execute_kw.side_effect = [
+            {"success": True, "tracking": "1Z", "pdf_b64": "JVBERi0xLjQ="},
+            {"success": True, "tracking": "1Z", "pdf_b64": "!!notb64"}]
+        out = fb.make_own_label("892986822645789")
+        assert "pdf_b64" not in out
+        assert open(out["label_path"], "rb").read() == b"%PDF-1.4"
+        assert oct(os.stat(out["label_path"]).st_mode & 0o777) == "0o600"
+        bad = fb.make_own_label("892986822645789")
+        assert bad["label_path"] == "" and "do NOT buy again" in bad["save_error"]
+        assert sorted(p.name for p in tmp_path.iterdir()) == [os.path.basename(out["label_path"])], \
+            "a failed save leaves no reserved file behind"
+
+    def test_make_own_label_never_retries_the_purchase(self, fb, mock_client, tmp_path, monkeypatch):
+        import xmlrpc.client
+        monkeypatch.setenv("FB_LISTER_LABEL_DIR", str(tmp_path))
+        mock_client._models.execute_kw.side_effect = ConnectionResetError("lost reply")
+        with pytest.raises(OdooError, match="UNKNOWN"):
+            fb.make_own_label("892986822645789")
+        assert len(_calls(mock_client)) == 1, "postage must never be bought twice"
+        assert not list(tmp_path.iterdir())
+        import http.client
+        for err in (xmlrpc.client.ProtocolError("h", 504, "Gateway Timeout", {}),
+                    http.client.IncompleteRead(b""), xmlrpc.client.ResponseError("bad xml")):
+            mock_client._models.execute_kw.side_effect = err
+            with pytest.raises(OdooError, match="UNKNOWN"):
+                fb.make_own_label("892986822645789")
+        assert not list(tmp_path.iterdir())
+        mock_client._models.execute_kw.side_effect = [{"success": True, "tracking": "1Z"}]
+        out = fb.make_own_label("892986822645789")
+        assert "no label PDF" in out["save_error"]
+
+    def test_record_payout_calls_once_and_never_retries(self, fb, mock_client):
+        mock_client._models.execute_kw.side_effect = [
+            {"success": True, "actions": ["qbo_payment", "qbo_deposit"],
+             "payout_recorded": True, "qbo_payment_id": "501", "qbo_deposit_id": "601",
+             "deposit_total": 9.75}]
+        out = fb.record_payout("1064906909484303")
+        model, method, args, _kw = _calls(mock_client)[0]
+        assert (model, method, args) == ("fb.marketplace.sale", "fb_record_payout",
+                                         ["1064906909484303"])
+        assert out["payout_recorded"] and out["deposit_total"] == 9.75
+        mock_client._models.execute_kw.side_effect = ConnectionResetError("lost reply")
+        with pytest.raises(OdooError, match="UNKNOWN"):
+            fb.record_payout("1064906909484303")
+        assert len(_calls(mock_client)) == 2, "booking the books is never retried"
+        with pytest.raises(OdooError):
+            fb.record_payout("12ab")
+
+    def test_update_order_sends_fee_and_payout_amount(self, fb, mock_client):
+        mock_client._models.execute_kw.side_effect = [
+            {"success": True, "actions": ["fee"], "fee": 1.2, "payout_amount": 10.8}]
+        out = fb.update_order("1064906909484303", fee=1.2, payout_amount=10.8)
+        _model, method, args, _kw = _calls(mock_client)[0]
+        assert method == "fb_order_sync"
+        assert args[1] == {"fee": 1.2, "payout_amount": 10.8}
+        assert (out["fee"], out["payout_amount"]) == (1.2, 10.8)
+
+    def test_update_order_rejects_bad_fee(self, fb, mock_client):
+        for kw in ({"fee": -1}, {"fee": True}, {"fee": float("nan")},
+                   {"payout_amount": float("inf")}, {"payout_amount": "10"}):
+            with pytest.raises(OdooError):
+                fb.update_order("1064906909484303", **kw)
+        assert not _calls(mock_client)
+
+    def test_update_order_rejects_non_text_identifiers(self, fb, mock_client):
+        for kw in ({"tracking": True}, {"tracking": "  "}, {"tracking": "1" * 65},
+                   {"fund_status": "paid", "payout_id": {"a": 1}}):
+            with pytest.raises(OdooError):
+                fb.update_order("1064906909484303", **kw)
+        assert not _calls(mock_client)
+
+    def test_import_order_validates_locally(self, fb, mock_client):
+        good = {"fb_order_id": "1064906909484303", "unit_price": 12.0, "label_mode": "fb"}
+        for listing_id in (True, 0, -1, 1.5, "x"):
+            with pytest.raises(OdooError):
+                fb.import_order(listing_id, good)
+        for bad in ({"unit_price": True}, {"unit_price": float("nan")}, {"label_mode": "?"},
+                    {"qty": -1}):
+            with pytest.raises(OdooError):
+                fb.import_order(10, {**good, **bad})
+        with pytest.raises(OdooError):
+            fb.import_order(10, {"fb_order_id": "1064906909484303", "label_mode": "fb"})
+        with pytest.raises(OdooError):
+            fb.update_order("1064906909484303", carrier="USPS")
+        with pytest.raises(OdooError):
+            fb.update_order("1064906909484303", payout_id="1")
+        assert not _calls(mock_client)
+
+    def test_orders_status_is_a_read(self, fb, mock_client):
+        mock_client._models.execute_kw.side_effect = [{"success": True, "orders": [
+            {"fb_order_id": "1064906909484303", "imported": False}]}]
+        out = fb.orders_status(["1064906909484303"])
+        assert out["orders"] == [{"fb_order_id": "1064906909484303", "imported": False}]
+        model, method, args, _ = _calls(mock_client)[0]
+        assert (model, method, args) == ("fb.marketplace.sale", "fb_orders_status",
+                                         [["1064906909484303"]])
+        assert fb.orders_status([]) == {"success": True, "orders": []}
+
+    def test_checkout_sales_is_a_scoped_read(self, fb, mock_client):
+        mock_client._models.execute_kw.side_effect = [[
+            {"id": 7, "listing_id": [10, "G430"], "fb_order_id": "1064906909484303",
+             "date": "2026-09-30 12:00:00", "qty": 1.0}]]
+        out = fb.checkout_sales([10], since_days=30)
+        assert out["sales"] == [{"listing_id": 10, "fb_order_id": "1064906909484303",
+                                 "date": "2026-09-30 12:00:00", "qty": 1.0}]
+        model, method, args, kw = _calls(mock_client)[0]
+        assert (model, method) == ("fb.marketplace.sale", "search_read")
+        domain = args[0]
+        assert ["listing_id", "in", [10]] in domain and ["fb_order_id", "!=", False] in domain
+        assert fb.checkout_sales([]) == {"success": True, "sales": []}
+        for bad in ([0], ["x"], [True]):
+            with pytest.raises(Exception):
+                fb.checkout_sales(bad)
+        with pytest.raises(OdooError):
+            fb.checkout_sales([10], since_days=0)
+
+    def test_mark_sold_closed_reports_temp_product_archived(self, fb, mock_client):
+        """A closed sale on a temp item archives its product server-side; the
+        reply must say so (read by id so the archived row still comes back)."""
+        sale = {"success": True, "sale_id": 3, "qty": 1.0, "price": 120.0,
+                "closed": True, "remaining": 0.0}
+        mock_client._models.execute_kw.side_effect = [
+            sale,
+            [{"id": 7, "name": "Bose A20", "state": "sold", "price": 150.0,
+              "is_temp": True, "product_tmpl_id": [2572, "Bose A20"]}],
+            [{"id": 2572, "active": False}],
+        ]
+        out = fb.mark_sold(7, price=120, ref="tg-1")
+        model, method, args, kw = _calls(mock_client)[2]
+        assert (model, method, args) == ("product.template", "read", [[2572]])
+        assert kw == {"fields": ["active"]}
+        assert out["summary"].endswith("; listing closed; product #2572 archived")
+
+    def test_mark_sold_closed_flags_product_left_active(self, fb, mock_client):
+        """If the product is still active after a closing sale, say it loudly;
+        a catalog product is expected to stay, a temp one is not."""
+        sale = {"success": True, "qty": 1.0, "price": 5.0, "closed": True, "remaining": 0.0}
+        mock_client._models.execute_kw.side_effect = [
+            sale,
+            [{"id": 7, "name": "X", "state": "sold", "price": 5.0,
+              "is_temp": True, "product_tmpl_id": [99, "X"]}],
+            [{"id": 99, "active": True}],
+        ]
+        assert fb.mark_sold(7, ref="a")["summary"].endswith("; product #99 still active")
+        mock_client._models.execute_kw.side_effect = [
+            sale,
+            [{"id": 8, "name": "Y", "state": "sold", "price": 5.0,
+              "is_temp": False, "product_tmpl_id": [100, "Y"]}],
+            [{"id": 100, "active": True}],
+        ]
+        assert fb.mark_sold(8, ref="b")["summary"].endswith(
+            "; product #100 still active (catalog product, kept)")
+
+    def test_mark_sold_archive_readback_failure_keeps_sale(self, fb, mock_client):
+        """The sale already happened; a failed read-back is a note, not an error."""
+        sale = {"success": True, "qty": 1.0, "price": 5.0, "closed": True, "remaining": 0.0}
+        mock_client._models.execute_kw.side_effect = [
+            sale,
+            [{"id": 7, "name": "X", "state": "sold", "price": 5.0,
+              "is_temp": True, "product_tmpl_id": [99, "X"]}],
+            RuntimeError("boom"),
+        ]
+        out = fb.mark_sold(7, ref="a")
+        assert out["sale"] == sale
+        assert "product #99 archive status unknown (boom)" in out["summary"]
+
     def test_mark_sold_omits_unset_price_and_close(self, fb, mock_client):
         """price=None must NOT reach the server (None → module treats as list
         price only when absent; XML-RPC cannot marshal None anyway)."""
@@ -544,6 +781,47 @@ class TestFbMarketplace:
         assert "No stock on hand." in out["notes"]
         assert "action_generate_ai_content" not in [c[1] for c in _calls(mock_client)]
 
+    def test_create_from_product_forwards_accept_cards_and_reads_description_full(
+            self, fb, mock_client):
+        """4.12 description template: the flag reaches the create and the
+        full (body + footer) text comes back from get / generate_content."""
+        from odoo_skill.errors import OdooError
+        tmpl = {"id": 42, "name": "Drum", "list_price": 20.0, "qty_available": 1.0,
+                "type": "product", "description_sale": False, "fb_temp": False}
+        draft = {"id": 12, "name": "Drum", "state": "draft", "description": "Body.",
+                 "description_full": "Body.\n\nPickup in Clearwater.\nCards OK.",
+                 "accept_cards": True}
+
+        def side_effect(db, uid, key, model, method, args, kw=None):
+            fields = (kw or {}).get("fields") or []
+            if method == "read" and model == "product.template" and "ebay_listed" in fields:
+                raise OdooError("Invalid field ebay_listed")
+            if method == "read" and model == "product.template":
+                return [tmpl]
+            if method == "search_read":
+                return []
+            if method == "create":
+                return 12
+            if method == "read":
+                return [draft]
+            if method == "action_generate_ai_content":
+                return True
+            raise AssertionError(method)
+
+        mock_client._models.execute_kw.side_effect = side_effect
+        out = fb.create_from_product(42, generate=False, accept_cards=True)
+        create = next(c for c in _calls(mock_client) if c[1] == "create")
+        assert create[2][0]["accept_cards"] is True
+        assert out["listing"]["description_full"].endswith("Cards OK.")
+        # Unset → not sent, so the Settings default applies server-side.
+        mock_client._models.execute_kw.reset_mock()
+        fb.create_from_product(42, generate=False)
+        create = next(c for c in _calls(mock_client) if c[1] == "create")
+        assert "accept_cards" not in create[2][0]
+        gen = fb.generate_content(12)
+        assert gen["description"] == "Body."
+        assert gen["description_full"].startswith("Body.\n\nPickup")
+
     def test_create_from_product_surfaces_access_errors_on_ebay_read(self, fb, mock_client):
         from odoo_skill.errors import OdooAccessError
         tmpl = {"id": 42, "name": "Drum", "list_price": 20.0, "qty_available": 0.0,
@@ -581,6 +859,84 @@ class TestFbMarketplace:
         assert _differs(100.0, 100.01) is True
         assert _differs(19.99, 19.99) is False
         assert _differs(0.1 + 0.2, 0.3) is False
+
+    # ── pending state + Facebook sync queue (module 4.9) ──────────────
+    def test_sync_queue_is_a_model_method_with_limit(self, fb, mock_client):
+        """fb_sync_queue is @api.model: no ids vector, limit as an Odoo kwarg."""
+        row = {"listing_id": 7, "name": "X", "state": "pending",
+               "listing_url": "https://www.facebook.com/marketplace/item/1/",
+               "fb_sync_action": "mark_pending", "fb_sync_requested": "2026-09-14 10:00:00",
+               "fb_sync_error": False}
+        mock_client._models.execute_kw.return_value = [row]
+        assert fb.sync_queue(limit=5) == [row]
+        model, method, args, kw = _calls(mock_client)[0]
+        assert (model, method, args) == (fb.MODEL, "fb_sync_queue", [])
+        assert kw == {"limit": 5}
+
+    def test_sync_queue_names_the_module_version_when_missing(self, fb, mock_client):
+        mock_client._models.execute_kw.side_effect = OdooError(
+            "The method 'fb_sync_queue' does not exist on the model 'fb.marketplace.listing'")
+        with pytest.raises(OdooError, match="4.9"):
+            fb.sync_queue()
+
+    def test_mark_pending_forwards_sync_flag(self, fb, mock_client):
+        """sync=False is the reconcile write-back: state only, nothing queued."""
+        mock_client._models.execute_kw.side_effect = [
+            True, [{"id": 7, "name": "X", "state": "pending", "fb_sync_action": False}]]
+        fb.mark_pending(7, sync=False)
+        model, method, args, kw = _calls(mock_client)[0]
+        assert (model, method, args) == (fb.MODEL, "action_mark_pending", [[7]])
+        assert kw == {"sync": False}
+
+    def test_mark_available_defaults_to_sync(self, fb, mock_client):
+        mock_client._models.execute_kw.side_effect = [
+            True, [{"id": 7, "name": "X", "state": "listed", "fb_sync_action": "mark_available"}]]
+        fb.mark_available(7)
+        _, method, args, kw = _calls(mock_client)[0]
+        assert (method, args, kw) == ("action_mark_available", [[7]], {"sync": True})
+
+    def test_mark_synced_failure_carries_a_truncated_note(self, fb, mock_client):
+        mock_client._models.execute_kw.side_effect = [
+            [{"listing_id": 7}], [{"id": 7, "name": "X", "state": "pending"}]]
+        fb.mark_synced(7, "tok1", ok=False, note="n" * 300)
+        _, method, args, kw = _calls(mock_client)[0]
+        assert (method, args) == ("fb_sync_done", [[7]])
+        assert kw == {"token": "tok1", "ok": False, "note": "n" * 200}
+
+    def test_mark_synced_passes_the_action_and_rejects_unknown_ones(self, fb, mock_client):
+        mock_client._models.execute_kw.side_effect = [
+            [{"listing_id": 7, "acknowledged": True}], [{"id": 7, "name": "X", "state": "listed"}]]
+        fb.mark_synced(7, "tok1", action="mark_available")
+        _, _, _, kw = _calls(mock_client)[0]
+        assert kw == {"token": "tok1", "ok": True, "action": "mark_available"}
+        with pytest.raises(OdooError, match="action must be one of"):
+            fb.mark_synced(7, "tok1", action="mark_sold")
+        with pytest.raises(OdooError, match="token is required"):
+            fb.mark_synced(7, "")
+
+    def test_string_booleans_are_rejected_not_coerced(self, fb, mock_client):
+        """JSON/CLI callers can send "false": bool("false") is True and would
+        ack a failed sync as done or queue a Facebook action."""
+        for bad in ("false", "true", 0, 1, None):
+            with pytest.raises(OdooError, match="must be true or false"):
+                fb.mark_synced(7, "tok1", ok=bad)
+            with pytest.raises(OdooError, match="must be true or false"):
+                fb.mark_pending(7, sync=bad)
+            with pytest.raises(OdooError, match="must be true or false"):
+                fb.mark_available(7, sync=bad)
+        assert not _calls(mock_client)
+
+    def test_pending_counts_as_open_for_duplicate_checks_and_summary(self):
+        from odoo_skill.models.fb_marketplace import OPEN_STATES, STATES
+        assert "pending" in OPEN_STATES
+        assert "pending" in STATES
+
+    def test_mark_synced_ok_sends_no_note(self, fb, mock_client):
+        mock_client._models.execute_kw.side_effect = [
+            [{"listing_id": 7}], [{"id": 7, "name": "X", "state": "pending"}]]
+        fb.mark_synced(7, "tok1")
+        _, _, _, kw = _calls(mock_client)[0]
+        assert kw == {"token": "tok1", "ok": True}
 
 
 # ── Inbound shipments ────────────────────────────────────────────────
@@ -1023,3 +1379,29 @@ class TestFieldFiltering:
         fb.search([], fields=["id", "name", "definitely_not_a_field"])
         _, _, _, odoo_kwargs = _calls(mock_client)[0]
         assert "definitely_not_a_field" in odoo_kwargs["fields"]
+
+
+def test_models_transport_never_resends(monkeypatch):
+    """The stdlib transport re-sends once on a reset connection; the client's
+    one-shot transport must not (a resent purchase buys postage twice)."""
+    from odoo_skill import client as client_mod
+    calls = []
+
+    def single(self, host, handler, body, verbose=False):
+        calls.append(1)
+        raise ConnectionResetError("reset")
+
+    monkeypatch.setattr(client_mod._OneShotTransport, "single_request", single)
+    with pytest.raises(ConnectionResetError):
+        client_mod._OneShotTransport().request("h", "/x", b"<x/>")
+    assert calls == [1]
+
+
+@pytest.mark.parametrize("url,kind", [("https://odoo.example", "_OneShotSafeTransport"),
+                                      ("http://odoo.example", "_OneShotTransport")])
+def test_models_proxy_uses_one_shot_transport(url, kind):
+    from odoo_skill import client as client_mod
+    c = client_mod.OdooClient.__new__(client_mod.OdooClient)
+    c._models = None
+    c.config = type("Cfg", (), {"url": url})()
+    assert type(c.models._ServerProxy__transport).__name__ == kind

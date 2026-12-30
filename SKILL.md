@@ -111,6 +111,145 @@ python3 skills/odoo/odoo.py "check stock for Widget X"
 ```
 
 
+## Invoice curation & QuickBooks reconciliation
+
+The `invoices` namespace (reached through the generic `call` command) covers
+the full customer-invoice lifecycle a bookkeeper works: create, post, query
+unpaid/overdue — plus **curation** (correcting a posted invoice) and
+**reconciliation** against QuickBooks via the `atech_qbo_invoice_autolink`
+module.
+
+| Method | Writes | What it does |
+|---|---|---|
+| `create_invoice` / `post_invoice` | ✓ | Create a draft, then post (validate) it |
+| `get_invoice` / `get_invoice_lines` | | Full record; editable line detail with IDs |
+| `get_unpaid_invoices` / `get_overdue_invoices` | | Open-balance queries |
+| `reset_to_draft` | ✓ | `button_draft` — unlock a posted invoice for editing |
+| `update_invoice_lines` | ✓ | Edit/add/remove lines on a **draft** invoice |
+| `reprice_line` | ✓ | Change one line's unit price (draft only) |
+| `void_invoice` | ✓ | `button_cancel`, reason stored in narration |
+| `push_qbo_update` | ✓ | Push a corrected posted invoice to QuickBooks now |
+| `get_reconciliation_status` | | Odoo balance + QBO mapping/self-heal state |
+| `run_qbo_selfheal` | ✓ | Trigger the hourly Odoo↔QBO payment self-heal sweep now |
+
+**The correct price-change flow** (unpaid, already-posted invoice) — each write
+step needs `--confirm`:
+
+```bash
+python3 odoo.py call invoices.reset_to_draft      --args '{"invoice_id": 42}' --confirm
+python3 odoo.py call invoices.reprice_line        --args '{"invoice_id": 42, "line_id": 118, "price_unit": 600.0}' --confirm
+python3 odoo.py call invoices.post_invoice        --args '{"invoice_id": 42}' --confirm
+# re-posting an already-mapped invoice auto-enqueues the QBO update push;
+# use push_qbo_update only to force it or after a failed job.
+python3 odoo.py call invoices.get_reconciliation_status --args '{"invoice_id": 42}'
+```
+
+Reconciliation is owned server-side. `update_invoice_lines` refuses unless the
+invoice is in draft — so curation always goes reset → edit → post, never a
+silent write to a posted invoice.
+
+## LTL (pallet) freight on a quotation
+
+When a quote ships LTL (palletized freight), **never add or price the FRT-LTL
+line yourself.** The `atech_ltl_freight` module owns it: give it the pallet
+count and the carrier's rate, and it creates exactly one freight line at
+`carrier cost + pallets × palletization rate` ($50/pallet, Sales settings).
+The palletization is baked into that line — the customer never sees it as a
+fee. Don't mention palletization to customers.
+
+| Method | Writes | What it does |
+|---|---|---|
+| `set_ltl_freight` | ✓ | `order_id`, `pallets` (> 0), `carrier_cost` → server builds/updates the FRT-LTL line; returns `{pallets, rate, palletization, carrier_cost, freight_price, line_id}` |
+
+```bash
+python3 odoo.py call sales.set_ltl_freight --args '{"order_id": 1754, "pallets": 2, "carrier_cost": 885.65}' --confirm
+```
+
+Rules the server enforces (don't fight them — report them):
+- One freight line only, qty 1, no discount, price = formula. Hand edits,
+  discounts, a second freight line, deleting it, or unticking LTL are refused
+  for non-managers.
+- An LTL order can't be confirmed with 0 pallets.
+- Only Sales managers can change the per-order rate; don't try.
+- After confirmation the freight is frozen (managers can amend).
+- A posted invoice that bills FRT-LTL can only be reset/cancelled/credited by
+  a Sales manager or accounting admin.
+
+If the carrier rate isn't known yet, ask the human for it (or for pallets) —
+don't guess a freight number.
+
+## Delivering an order's goods
+
+When a human confirms an order has physically shipped, the `sales` namespace
+marks the goods delivered by validating the outgoing transfer chain. This
+warehouse runs a **3-step route** (Pick → Pack → Out), so `deliver_order`
+walks the whole chain — validating each transfer as its predecessor readies
+it — until the Out is `done`. That flips the order's `delivery_status`, which
+in turn flips `invoice_status` for delivery-based invoicing.
+
+| Method | Writes | What it does |
+|---|---|---|
+| `get_delivery_status` | | Order `delivery_status`/`invoice_status` + every transfer's state (+ any FSM/POD task IDs, for reference) |
+| `deliver_order` | ✓ | Validate the Pick → Pack → Out chain; sets each move's done qty and `picked`, then native `button_validate` |
+
+```bash
+python3 odoo.py call sales.get_delivery_status --args '{"order_id": 1706}'
+python3 odoo.py call sales.deliver_order       --args '{"order_id": 1706}' --confirm
+```
+
+Safety rules baked in:
+- Refuses anything but a confirmed `sale`/`done` order (confirm the quotation
+  first).
+- Validates only fully-**reserved** (`assigned`) transfers. A transfer that
+  can't reserve its stock is returned under `blocked`, never force-shipped.
+- A `button_validate` that returns a wizard (e.g. a backorder prompt) is
+  reported, not clicked through. Quantities are set to full demand, so a
+  backorder prompt should not arise.
+- **Goods only.** It never completes a Field Service / proof-of-delivery task —
+  `get_delivery_status` surfaces those IDs for reference; the FSM job is
+  managed separately.
+
+The return gives `delivery_status`, `invoice_status`, the list of `delivered`
+transfers, and any `blocked` ones with a reason — so the agent can report
+exactly what shipped and what still needs a human.
+
+## Recycling: send to the workbench, then write off
+
+AndersonTech recycles stock in **two steps**, on the `inventory` namespace:
+
+1. **`send_to_recycling`** — an internal transfer of the item out of its bin
+   into the **Recycling_Workbench** staging location. The stock is still on
+   hand, now parked at the workbench for dismantle/weigh.
+2. **`complete_recycling`** — a `stock.scrap` out of the workbench to the
+   Virtual/Scrap location. That is the **write-off**: the item leaves
+   inventory. Mirrors how the warehouse already scraps, with the workbench as
+   the visible staging step in between.
+
+| Method | Writes | What it does |
+|---|---|---|
+| `recycling_contents` | | List what is staged in the workbench (product, qty, lot) |
+| `send_to_recycling` | ✓ | Internal transfer `bin → Recycling_Workbench` for `quantity` units |
+| `complete_recycling` | ✓ | Scrap `Recycling_Workbench → Virtual/Scrap` (removes from inventory) |
+
+```bash
+python3 odoo.py call inventory.recycling_contents
+python3 odoo.py call inventory.send_to_recycling  --args '{"product_id": 13979, "quantity": 1}' --confirm
+python3 odoo.py call inventory.complete_recycling --args '{"product_id": 13979}' --confirm   # qty defaults to all staged
+```
+
+Safety rules baked in:
+- **Never guesses the bin.** If the product sits in more than one internal
+  location and no `source_location_id` is given, `send_to_recycling` returns
+  `{needs_source, candidates}` and writes nothing — pass one of the candidate
+  `location_id`s.
+- `send_to_recycling` only validates a fully-**reserved** transfer; if the bin
+  can't cover the quantity it reports `blocked`, never force-ships.
+- `complete_recycling` scraps **only what is staged in the workbench**. Nothing
+  staged → it raises (it will not reach back into a sale bin); asking for more
+  than is staged → it raises.
+- Both need `--confirm`. Locations are resolved by name/flag at runtime
+  (Recycling_Workbench; the usage-`inventory` scrap location), not hardcoded.
+
 ## Custom Modules (AndersonTech)
 
 The subcommands above cover core Odoo. The AndersonTech custom modules add

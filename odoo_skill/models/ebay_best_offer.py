@@ -98,7 +98,7 @@ class EbayBestOfferOps(BaseOps):
     LIST_FIELDS = _LIST_FIELDS
     DETAIL_FIELDS = _DETAIL_FIELDS
     ORDER = "received_at desc, id desc"
-    REQUIRED_GROUPS = ("sale_ebay.group_ebay_offers", "sales_team.group_sale_manager")
+    REQUIRED_GROUPS = ("sale_ebay.group_ebay_promotions", "sales_team.group_sale_manager")
     ALLOWED_ACTIONS = frozenset({
         "action_accept", "action_decline", "action_counter",
         "action_record_review", "action_message_buyer", "action_sync_now",
@@ -223,7 +223,23 @@ class EbayBestOfferOps(BaseOps):
         call_kwargs = {k: v for k, v in kwargs.items() if v is not None}
         if message:
             call_kwargs["message"] = message
-        self.client.execute(self.MODEL, method, [rid], *args, **call_kwargs)
+        result = self.client.execute(self.MODEL, method, [rid], *args, **call_kwargs)
+        # sale_ebay >= 17.0.1.104.0 (modern answers): when eBay's reply is unclear the
+        # server returns a warning notification instead of True and locks the offer.
+        # The answer may or may not have reached eBay: never report it as done and
+        # never send the buyer message on top of it.
+        params = result.get("params") if isinstance(result, dict) else None
+        if isinstance(params, dict) and params.get("type") == "warning":
+            try:
+                out = self.offer(rid)
+            except OdooError as exc:
+                out = {"id": rid, "best_offer_id": rec.get("best_offer_id"),
+                       "readback_error": str(exc)[:200]}
+            out["response"] = "unconfirmed"
+            out["buyer_message_status"] = "not sent (answer unconfirmed)" if buyer_message else None
+            out["summary"] = ("UNCONFIRMED. " + str(params.get("message") or
+                              "eBay did not confirm the answer; do not answer again until the next sync."))
+            return out
         notice = None
         if buyer_message:
             try:
